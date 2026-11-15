@@ -1,0 +1,166 @@
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// Normalized routing metadata plus the original payload for future sinks.
+#[derive(Debug)]
+pub struct Event {
+    pub kind: String,
+    pub thread_id: Option<String>,
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    pub project: Option<String>,
+    pub timestamp: Option<String>,
+    pub summary: String,
+    pub payload: Value,
+}
+/// Replace or compose this handler to add routing/webhook delivery later.
+pub trait EventSink {
+    fn handle(&self, event: &Event);
+}
+pub struct TerminalSink;
+impl EventSink for TerminalSink {
+    fn handle(&self, e: &Event) {
+        // Debug formatting escapes newlines and terminal control characters.
+        tracing::info!(event = %e.kind, thread = ?e.thread_id, title = ?e.title,
+            project_id = ?e.project_id, project = ?e.project, timestamp = ?e.timestamp,
+            summary = ?e.summary, "T3 event");
+        let _ = &e.payload; // retained for future sinks; avoid dumping sensitive full payloads
+    }
+}
+#[derive(Default)]
+pub struct Normalizer {
+    threads: HashMap<String, Value>,
+    projects: HashMap<String, String>,
+}
+fn string(v: &Value, key: &str) -> Option<String> {
+    v[key].as_str().map(str::to_owned)
+}
+impl Normalizer {
+    pub fn apply(&mut self, v: &Value) -> Vec<Event> {
+        let kind = v["kind"].as_str().unwrap_or("unknown");
+        if kind == "snapshot" {
+            self.threads.clear();
+            if let Some(projects) = v["snapshot"]["projects"].as_array() {
+                for p in projects {
+                    if let (Some(id), Some(title)) = (string(p, "id"), string(p, "title")) {
+                        self.projects.insert(id, title);
+                    }
+                }
+            }
+            if let Some(threads) = v["snapshot"]["threads"].as_array() {
+                for t in threads {
+                    if let Some(id) = string(t, "id") {
+                        self.threads.insert(id, t.clone());
+                    }
+                }
+            }
+            return vec![self.event(
+                "snapshot",
+                v,
+                None,
+                format!("Subscribed: {} threads", self.threads.len()),
+            )];
+        }
+        if kind == "project.updated" {
+            let p = &v["project"];
+            if let (Some(id), Some(title)) = (string(p, "id"), string(p, "title")) {
+                self.projects.insert(id, title);
+            }
+        }
+        let id = string(&v["thread"], "id").or_else(|| string(v, "threadId"));
+        let mut out = Vec::new();
+        if kind == "thread.updated" {
+            let t = &v["thread"];
+            let prev = id.as_ref().and_then(|id| self.threads.get(id)).cloned();
+            if let Some(id) = &id {
+                self.threads.insert(id.clone(), t.clone());
+            }
+            if prev.is_none() {
+                out.push(self.event(
+                    "thread.created",
+                    v,
+                    id.clone(),
+                    "Thread first observed".into(),
+                ));
+            }
+            if let Some(p) = prev {
+                for (field, event) in [
+                    ("status", "run.status.changed"),
+                    ("activeRunId", "run.changed"),
+                    ("pendingRuntimeRequest", "request.changed"),
+                ] {
+                    if p[field] != t[field] {
+                        out.push(self.event(
+                            event,
+                            v,
+                            id.clone(),
+                            format!("{field}: {} -> {}", short(&p[field]), short(&t[field])),
+                        ));
+                    }
+                }
+            }
+        }
+        let summary = v
+            .get("thread")
+            .map(|t| {
+                format!(
+                    "status={} pending={}",
+                    short(&t["status"]),
+                    short(&t["pendingRuntimeRequest"])
+                )
+            })
+            .unwrap_or_else(|| short(v));
+        out.push(self.event(kind, v, id.clone(), summary));
+        if kind == "thread.removed"
+            && let Some(id) = id
+        {
+            self.threads.remove(&id);
+        }
+        out
+    }
+    fn event(&self, kind: &str, v: &Value, id: Option<String>, summary: String) -> Event {
+        let t = id.as_ref().and_then(|i| self.threads.get(i));
+        let project_id = t
+            .and_then(|t| string(t, "projectId"))
+            .or_else(|| string(v, "projectId"));
+        Event {
+            kind: kind.into(),
+            thread_id: id,
+            title: t.and_then(|t| string(t, "title")),
+            project: project_id
+                .as_ref()
+                .and_then(|id| self.projects.get(id))
+                .cloned(),
+            project_id,
+            timestamp: string(v, "timestamp")
+                .or_else(|| string(v, "createdAt"))
+                .or_else(|| t.and_then(|t| string(t, "updatedAt"))),
+            summary,
+            payload: v.clone(),
+        }
+    }
+}
+fn short(v: &Value) -> String {
+    v.to_string().chars().take(240).collect()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn snapshot_and_transitions() {
+        let mut n = Normalizer::default();
+        n.apply(&json!({"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"Project"}],"threads":[{"id":"t","title":"Hello","projectId":"p","status":"running"}]}}));
+        let events = n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","title":"Hello","projectId":"p","status":"idle","pendingRuntimeRequest":{"id":"r","kind":"approval"}}}));
+        assert!(events.iter().any(|e| e.kind == "run.status.changed"));
+        assert!(events.iter().any(|e| e.kind == "request.changed"));
+        assert_eq!(events.last().unwrap().project.as_deref(), Some("Project"));
+        assert!(!events.iter().any(|e| e.kind == "thread.created"));
+        assert_eq!(
+            n.apply(&json!({"kind":"future.event","threadId":"t"}))[0]
+                .title
+                .as_deref(),
+            Some("Hello")
+        );
+    }
+}
