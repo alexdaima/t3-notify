@@ -106,7 +106,11 @@ count as `completed`. Configure statuses for your server's observed values.
 
 Delivery runs on a bounded queue (256 items), with a 15 second request timeout,
 5 attempts and backoff of 1, 2, 4, 8 seconds. Redirects are disabled to protect the
-auth header. Failures log neither the destination nor authorization value. A full
+auth header. Failures log the destination host/path (never query strings), HTTP status, a
+redacted response excerpt of at most 200 characters, and error kind. Authorization
+values are never logged. A pasted `Authorization:` prefix is stripped case-insensitively
+and surrounding whitespace/newlines are trimmed. Requests use application/json.
+HTTP 4xx responses other than 429 are not retried. A full
 queue drops events with a warning. Success is deduplicated by thread and run ID
 for the process lifetime, including reconnects. Run IDs are recovered from latestRunId / activeRunId in the current or preceding
 thread snapshot. Without a run ID, deduplication uses thread ID, new status and

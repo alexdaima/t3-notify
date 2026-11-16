@@ -28,6 +28,78 @@ fn key(v: &Value) -> Option<(String, String)> {
         },
     ))
 }
+fn normalize_auth(value: &str) -> &str {
+    let value = value.trim();
+    if value
+        .get(..14)
+        .is_some_and(|p| p.eq_ignore_ascii_case("Authorization:"))
+    {
+        value[14..].trim()
+    } else {
+        value
+    }
+}
+fn error_kind(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_decode() {
+        "decode"
+    } else if error.is_connect() {
+        // Inspect the source only for classification; never emit its text/URL.
+        use std::error::Error;
+        let mut source = error.source();
+        while let Some(e) = source {
+            let text = e.to_string().to_ascii_lowercase();
+            if ["tls", "certificate", "cert", "ssl"]
+                .iter()
+                .any(|s| text.contains(s))
+            {
+                return "tls";
+            }
+            source = e.source();
+        }
+        "connect"
+    } else if error.is_body() {
+        "body"
+    } else if error.is_builder() {
+        "builder"
+    } else if error.is_redirect() {
+        "redirect"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "other"
+    }
+}
+fn safe_excerpt(body: &str, auth: &str, url: &reqwest::Url) -> String {
+    let mut text = body.to_owned();
+    for secret in [
+        auth,
+        auth.split_once(' ').map(|(_, v)| v).unwrap_or(auth),
+        url.query().unwrap_or(""),
+    ] {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[REDACTED]");
+        }
+    }
+    // A response may echo a URL, including a query unrelated to our destination.
+    let mut clean = String::new();
+    let mut in_query = false;
+    for c in text.chars() {
+        if c == '?' {
+            clean.push_str("?[REDACTED]");
+            in_query = true;
+        } else if in_query {
+            if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>') {
+                in_query = false;
+                clean.push(c);
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    clean.chars().take(200).collect()
+}
 impl WebhookSink {
     pub fn load(dry_run: bool) -> Result<Self> {
         let path = std::env::var_os("HOME")
@@ -88,10 +160,10 @@ impl WebhookSink {
             {
                 bail!("Invalid webhook URL scheme or credentials");
             }
-            let mut header = reqwest::header::HeaderValue::from_str(
+            let mut header = reqwest::header::HeaderValue::from_str(normalize_auth(
                 auth.as_deref()
                     .context("Set T3_NOTIFY_WEBHOOK_AUTH or config auth")?,
-            )
+            ))
             .map_err(|_| anyhow::anyhow!("Invalid webhook Authorization header"))?;
             header.set_sensitive(true);
             Some((parsed, header))
@@ -113,20 +185,54 @@ impl WebhookSink {
                 }
                 let (url, auth) = destination.as_ref().unwrap();
                 for attempt in 0..5 {
-                    // Never print reqwest errors: they can include the secret webhook URL.
-                    let success = client
+                    let result = client
                         .post(url.clone())
                         .header(reqwest::header::AUTHORIZATION, auth.clone())
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
                         .json(&v)
                         .send()
-                        .await
-                        .map(|r| r.status().is_success())
-                        .unwrap_or(false);
-                    if success {
-                        sent.insert(k.clone());
+                        .await;
+                    let retry = match result {
+                        Ok(mut response) => {
+                            let status = response.status();
+                            if status.is_success() {
+                                sent.insert(k.clone());
+                                break;
+                            }
+                            // Read a bounded prefix so an error response cannot allocate unbounded memory.
+                            let mut bytes = Vec::new();
+                            let mut kind = "http";
+                            while bytes.len() < 4096 {
+                                match response.chunk().await {
+                                    Ok(Some(chunk)) => {
+                                        let count = chunk.len().min(4096 - bytes.len());
+                                        bytes.extend_from_slice(&chunk[..count]);
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        kind = error_kind(&e);
+                                        break;
+                                    }
+                                }
+                            }
+                            let body = safe_excerpt(
+                                &String::from_utf8_lossy(&bytes),
+                                auth.to_str().unwrap_or(""),
+                                url,
+                            );
+                            tracing::warn!(attempt = attempt + 1, status = status.as_u16(), error_kind = kind,
+                                host = ?url.host_str(), path = ?url.path(), body = ?body, "Webhook delivery failed");
+                            !status.is_client_error() || status.as_u16() == 429
+                        }
+                        Err(e) => {
+                            tracing::warn!(attempt = attempt + 1, error_kind = error_kind(&e),
+                                host = ?url.host_str(), path = ?url.path(), "Webhook delivery failed (no HTTP response)");
+                            true
+                        }
+                    };
+                    if !retry {
                         break;
                     }
-                    tracing::warn!(attempt = attempt + 1, "Webhook delivery failed");
                     if attempt < 4 {
                         tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                     }
@@ -235,5 +341,31 @@ mod regression_tests {
                 .unwrap();
             assert_eq!(payload(e).unwrap()["run_id"], "run-1");
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn trims_auth_prefix() {
+        assert_eq!(
+            normalize_auth(" \n aUtHoRiZaTiOn: Bearer test-value \r\n"),
+            "Bearer test-value"
+        );
+        assert_eq!(normalize_auth("  Bearer test-value\n"), "Bearer test-value");
+        assert_eq!(normalize_auth("Authorization:\n"), "");
+    }
+    #[test]
+    fn redacts_body() {
+        let url = reqwest::Url::parse("https://example.invalid/hook?private=value").unwrap();
+        let excerpt = safe_excerpt(
+            "Bearer test-value https://example.invalid/hook?private=value",
+            "Bearer test-value",
+            &url,
+        );
+        assert!(!excerpt.contains("test-value"));
+        assert!(!excerpt.contains("private=value"));
+        assert!(safe_excerpt(&"x".repeat(300), "", &url).chars().count() == 200);
     }
 }
