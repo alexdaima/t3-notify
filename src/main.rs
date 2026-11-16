@@ -1,7 +1,8 @@
 mod events;
+mod webhook;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use events::{EventSink, Normalizer, TerminalSink};
+use events::{EventSink, Normalizer};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
@@ -22,6 +23,8 @@ struct Config {
     token_file: Option<PathBuf>,
     #[arg(long, env = "T3_NOTIFY_HOME")]
     home: Option<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
 }
 impl Config {
     fn endpoint(&self) -> Result<String> {
@@ -155,10 +158,11 @@ async fn main() -> Result<()> {
         .init();
     let config = Config::parse();
     config.token()?;
+    let sink = webhook::WebhookSink::load(config.dry_run)?;
     let mut delay = 1;
     loop {
         let started = tokio::time::Instant::now();
-        tokio::select! { _ = tokio::signal::ctrl_c() => { info!("Stopping"); return Ok(()); }, result = session(&config, &TerminalSink) => { if result.is_err() { warn!("Disconnected or unavailable; retrying (check server, token, and protocol compatibility)"); } } }
+        tokio::select! { _ = tokio::signal::ctrl_c() => { info!("Stopping"); return Ok(()); }, result = session(&config, &sink) => { if result.is_err() { warn!("Disconnected or unavailable; retrying (check server, token, and protocol compatibility)"); } } }
         if started.elapsed() > Duration::from_secs(60) {
             delay = 1;
         }
@@ -219,12 +223,16 @@ mod protocol_tests {
             token: Some("test-token".into()),
             token_file: None,
             home: None,
+            dry_run: false,
         };
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), session(&config, &TerminalSink))
-                .await
-                .unwrap()
-                .is_err()
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                session(&config, &events::TerminalSink)
+            )
+            .await
+            .unwrap()
+            .is_err()
         );
         server.await.unwrap();
     }

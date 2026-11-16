@@ -13,3 +13,5 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

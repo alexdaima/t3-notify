@@ -1,7 +1,7 @@
 # t3-notify
 
 Read-only Rust service that logs T3 Code's live orchestration shell events.
-No webhooks are sent. Requires Rust/Cargo and a running T3 Code server.
+Optional webhook forwarding is available. Requires Rust/Cargo and a running T3 Code server.
 
 ## Build and run
 
@@ -79,6 +79,38 @@ can be missed and snapshots repeat. No durable replay/delivery guarantee is prov
 
 `events::Normalizer` converts shell values to `Event` (routing metadata plus original
 JSON). `EventSink` isolates handling; `TerminalSink` is the initial implementation.
-A future async delivery layer can route by `thread_id`/`project_id` to a webhook sink
-without changing discovery or the wire protocol. No mapping or webhook transport
-is implemented yet.
+The webhook sink adds asynchronous delivery without changing the wire protocol.
+Per-thread/project destination mapping remains a future extension.
+
+## Webhook sink
+
+Set `T3_NOTIFY_WEBHOOK_URL` and `T3_NOTIFY_WEBHOOK_AUTH` in your runtime environment.
+Auth is the **full Authorization header value**, including its scheme. Never put
+credentials in source control or paste them into logs. With no webhook URL the
+service continues as a terminal logger.
+
+Alternatively create `~/.t3-notify/webhook.json` outside this repository, with JSON
+string fields `url` and `auth`, and optional `statuses` (an array of status strings).
+On Unix, run `chmod 600 ~/.t3-notify/webhook.json`; other permissions are rejected.
+Environment values override file fields. `T3_NOTIFY_WEBHOOK_STATUSES` is a comma
+separated list and defaults to `completed` when neither source sets statuses.
+
+Run `cargo run -- --token-file /path/to/t3-tots/token --dry-run` to print the JSON
+payload without sending HTTP requests. Dry-run also works without webhook credentials.
+Trigger a status transition to a configured status and inspect the printed payload.
+Payload fields are `event`, `thread_id`, `title`, `project_id`, `project`, `timestamp`,
+`old_status`, `new_status`, `run_id`, and `summary`. Missing metadata is JSON null.
+Only `run.status.changed` events with a configured new status are forwarded.
+This uses the shell's exact status strings; a shell transition to `idle` does not
+count as `completed`. Configure statuses for your server's observed values.
+
+Delivery runs on a bounded queue (256 items), with a 15 second request timeout,
+5 attempts and backoff of 1, 2, 4, 8 seconds. Redirects are disabled to protect the
+auth header. Failures log neither the destination nor authorization value. A full
+queue drops events with a warning. Success is deduplicated by thread and run ID
+for the process lifetime, including reconnects. Events without a run ID are skipped;
+when activeRunId clears, the preceding thread update's activeRunId is used.
+Deduplication is in memory and resets at restart. Retry after an ambiguous network
+failure can repeat a POST already accepted by the receiver; receivers should also
+use thread_id + run_id for idempotency. Exhausted failures are logged and dropped.
+Ctrl-C exits immediately and does not drain queued deliveries.

@@ -90,9 +90,17 @@ impl Normalizer {
                     ("pendingRuntimeRequest", "request.changed"),
                 ] {
                     if p[field] != t[field] {
+                        let mut payload = v.clone();
+                        payload["old_status"] = p["status"].clone();
+                        payload["new_status"] = t["status"].clone();
+                        payload["run_id"] = t["activeRunId"]
+                            .as_str()
+                            .or_else(|| p["activeRunId"].as_str())
+                            .map(Value::from)
+                            .unwrap_or(Value::Null);
                         out.push(self.event(
                             event,
-                            v,
+                            &payload,
                             id.clone(),
                             format!("{field}: {} -> {}", short(&p[field]), short(&t[field])),
                         ));
