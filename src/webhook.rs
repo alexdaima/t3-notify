@@ -22,7 +22,10 @@ fn payload(e: &Event) -> Option<Value> {
 fn key(v: &Value) -> Option<(String, String)> {
     Some((
         v["thread_id"].as_str()?.into(),
-        v["run_id"].as_str()?.into(),
+        match v["run_id"].as_str() {
+            Some(run) => format!("run:{run}"),
+            None => format!("fallback:{}", json!([v["new_status"], v["timestamp"]])),
+        },
     ))
 }
 impl WebhookSink {
@@ -97,7 +100,7 @@ impl WebhookSink {
             let mut sent = HashSet::new();
             while let Some(v) = rx.recv().await {
                 let Some(k) = key(&v) else {
-                    tracing::warn!("Skipping webhook event without thread/run identity");
+                    tracing::warn!("Skipping webhook event without thread identity");
                     continue;
                 };
                 if sent.contains(&k) {
@@ -182,6 +185,55 @@ mod tests {
         let mut seen = HashSet::new();
         assert!(seen.insert(key(&v).unwrap()));
         assert!(!seen.insert(key(&v).unwrap()));
-        assert!(key(&json!({"thread_id":"t"})).is_none());
+        assert!(key(&json!({})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::events::Normalizer;
+    #[test]
+    fn completion_without_run_is_delivered_once() {
+        let mut n = Normalizer::default();
+        n.apply(&json!({"kind":"snapshot","snapshot":{"threads":[{"id":"t","status":"waiting"}]}}));
+        let events = n.apply(&json!({"kind":"thread.updated","timestamp":"2026-11-16T00:00:00Z","thread":{"id":"t","status":"completed"}}));
+        let e = events
+            .iter()
+            .find(|e| e.kind == "run.status.changed")
+            .unwrap();
+        let v = payload(e).unwrap();
+        assert_eq!(v["run_id"], Value::Null);
+        let sink = WebhookSink {
+            queue: None,
+            statuses: ["completed".into()].into(),
+        };
+        let mut sent = HashSet::new();
+        let mut deliveries = Vec::new();
+        for _ in 0..2 {
+            if sink.accepts(&v) && sent.insert(key(&v).unwrap()) {
+                deliveries.push(v.clone());
+            }
+        }
+        assert_eq!(deliveries.len(), 1);
+        let mut later = v.clone();
+        later["timestamp"] = json!("2026-11-16T01:00:00Z");
+        assert_ne!(key(&v), key(&later));
+    }
+    #[test]
+    fn recovers_latest_run_from_snapshot() {
+        for field in ["latestRunId", "activeRunId"] {
+            let mut n = Normalizer::default();
+            let mut thread = json!({"id":"t","status":"waiting"});
+            thread[field] = json!("run-1");
+            n.apply(&json!({"kind":"snapshot","snapshot":{"threads":[thread]}}));
+            let events =
+                n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","status":"completed"}}));
+            let e = events
+                .iter()
+                .find(|e| e.kind == "run.status.changed")
+                .unwrap();
+            assert_eq!(payload(e).unwrap()["run_id"], "run-1");
+        }
     }
 }

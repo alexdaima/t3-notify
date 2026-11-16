@@ -93,8 +93,10 @@ impl Normalizer {
                         let mut payload = v.clone();
                         payload["old_status"] = p["status"].clone();
                         payload["new_status"] = t["status"].clone();
-                        payload["run_id"] = t["activeRunId"]
+                        payload["run_id"] = t["latestRunId"]
                             .as_str()
+                            .or_else(|| t["activeRunId"].as_str())
+                            .or_else(|| p["latestRunId"].as_str())
                             .or_else(|| p["activeRunId"].as_str())
                             .map(Value::from)
                             .unwrap_or(Value::Null);

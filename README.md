@@ -108,8 +108,11 @@ Delivery runs on a bounded queue (256 items), with a 15 second request timeout,
 5 attempts and backoff of 1, 2, 4, 8 seconds. Redirects are disabled to protect the
 auth header. Failures log neither the destination nor authorization value. A full
 queue drops events with a warning. Success is deduplicated by thread and run ID
-for the process lifetime, including reconnects. Events without a run ID are skipped;
-when activeRunId clears, the preceding thread update's activeRunId is used.
+for the process lifetime, including reconnects. Run IDs are recovered from latestRunId / activeRunId in the current or preceding
+thread snapshot. Without a run ID, deduplication uses thread ID, new status and
+event timestamp; run_id is null in the payload. Only missing thread IDs are skipped.
+If both run ID and timestamp are absent, repeated identical thread/status events
+share a fallback key for the process lifetime.
 Deduplication is in memory and resets at restart. Retry after an ambiguous network
 failure can repeat a POST already accepted by the receiver; receivers should also
 use thread_id + run_id for idempotency. Exhausted failures are logged and dropped.
