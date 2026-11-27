@@ -8,13 +8,20 @@ pub struct WebhookSink {
     queue: Option<mpsc::Sender<Value>>,
 }
 fn payload(e: &Event) -> Option<Value> {
-    if e.kind != "run.status.changed" || e.payload["source"] == "projection" {
+    if !matches!(e.kind.as_str(), "run.status.changed" | "request.opened")
+        || e.payload["source"] == "projection"
+    {
         return None;
     }
-    let status = e.payload["new_status"].as_str()?;
+    let status = if e.kind == "request.opened" {
+        "needs_input"
+    } else {
+        e.payload["new_status"].as_str()?
+    };
     let outcome = match status {
         "completed" | "settled" => "run.finished",
         "failed" => "run.failed",
+        "needs_input" => "request.opened",
         _ => return None,
     };
     let thread = &e.payload["thread"];
@@ -29,10 +36,16 @@ fn payload(e: &Event) -> Option<Value> {
         json!({"event":outcome,"thread_id":e.thread_id,"title":e.title,
         "project_id":e.project_id,"project":e.project,"timestamp":e.timestamp,
         "old_status":e.payload["old_status"],"new_status":e.payload["new_status"],
-        "run_id":e.payload["run_id"],"final_status":status,"run_ordinal":thread.get("latestRunOrdinal").or_else(||thread.get("runOrdinal")).cloned().unwrap_or_else(||known("ordinal")),"pr_url":thread.get("prUrl").or_else(||thread.get("pullRequestUrl")).cloned().unwrap_or_else(||known("pr_url")),"needs_input":thread.get("pendingRuntimeRequest").cloned().unwrap_or_else(||known("needs_input")),"summary":e.summary}),
+        "run_id":e.payload["run_id"],"final_status":status,"status":status,"request_id":e.payload["request_id"],"episode_id":e.payload["episode_id"],"run_ordinal":thread.get("latestRunOrdinal").or_else(||thread.get("runOrdinal")).cloned().unwrap_or_else(||known("ordinal")),"pr_url":thread.get("prUrl").or_else(||thread.get("pullRequestUrl")).cloned().unwrap_or_else(||known("pr_url")),"needs_input":thread.get("pendingRuntimeRequest").cloned().unwrap_or_else(||known("needs_input")),"summary":e.summary}),
     )
 }
 fn key(v: &Value) -> Option<(String, String)> {
+    if v["status"] == "needs_input" {
+        return Some((
+            v["thread_id"].as_str()?.into(),
+            json!(["input", v["run_id"], v["request_id"], v["episode_id"]]).to_string(),
+        ));
+    }
     Some((
         v["thread_id"].as_str()?.into(),
         match v["run_id"].as_str() {
@@ -240,7 +253,10 @@ impl WebhookSink {
         Ok(Self { queue: Some(tx) })
     }
     fn accepts(&self, v: &Value) -> bool {
-        matches!(v["event"].as_str(), Some("run.finished" | "run.failed"))
+        matches!(
+            v["event"].as_str(),
+            Some("run.finished" | "run.failed" | "request.opened")
+        )
     }
 }
 impl EventSink for WebhookSink {
@@ -272,7 +288,7 @@ mod tests {
         let v = payload(&e).unwrap();
         assert_eq!(
             v,
-            json!({"event":"run.finished","thread_id":"t","title":"Title","project_id":null,"project":null,"timestamp":null,"old_status":"running","new_status":"completed","run_id":"r","final_status":"completed","run_ordinal":null,"pr_url":null,"needs_input":null,"summary":"done"})
+            json!({"event":"run.finished","thread_id":"t","title":"Title","project_id":null,"project":null,"timestamp":null,"old_status":"running","new_status":"completed","run_id":"r","final_status":"completed","status":"completed","request_id":null,"episode_id":null,"run_ordinal":null,"pr_url":null,"needs_input":null,"summary":"done"})
         );
         let sink = WebhookSink { queue: None };
         assert!(sink.accepts(&v));
@@ -410,5 +426,71 @@ mod outcome_tests {
             assert!(!v["pr_url"].is_null());
         }
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use crate::{
+        events::Normalizer,
+        history::{DurableSink, History},
+    };
+    #[tokio::test]
+    async fn input_episodes_survive_restart_and_do_not_consume_completion() {
+        let path = std::env::temp_dir().join(format!("t3-input-{}.json", rand::random::<u64>()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut sink = DurableSink {
+            sink: WebhookSink {
+                queue: Some(tx.clone()),
+            },
+            history: std::sync::Mutex::new(History::load(path.clone()).unwrap()),
+        };
+        let mut n = Normalizer::default();
+        n.apply(&json!({"kind":"snapshot","snapshot":{"threads":[{"id":"t","status":"running","activeRunId":"r"}]}}));
+        let pending = json!({"kind":"thread.updated","thread":{"id":"t","status":"waiting","activeRunId":"r","pendingRuntimeRequest":{"id":"q","kind":"user_input","status":"pending"}}});
+        let opened = n.apply(&pending);
+        for e in &opened {
+            sink.handle(e);
+        }
+        let v = rx.try_recv().unwrap();
+        assert_eq!(v["status"], "needs_input");
+        assert_eq!(v["run_id"], "r");
+        assert_eq!(v["event"], "request.opened");
+        for e in n.apply(&pending) {
+            sink.handle(&e);
+        }
+        sink = DurableSink {
+            sink: WebhookSink { queue: Some(tx) },
+            history: std::sync::Mutex::new(History::load(path.clone()).unwrap()),
+        };
+        for e in &opened {
+            sink.handle(e);
+        }
+        assert!(rx.try_recv().is_err());
+        for e in n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","status":"running","activeRunId":"r","pendingRuntimeRequest":null}})) {sink.handle(&e);}
+        // Same request ID after an explicit resume is a distinct episode.
+        for e in n.apply(&pending) {
+            sink.handle(&e);
+        }
+        assert_eq!(rx.try_recv().unwrap()["status"], "needs_input");
+        assert!(rx.try_recv().is_err());
+        for e in n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","status":"completed","latestRunId":"r","pendingRuntimeRequest":null}})) {sink.handle(&e);}
+        assert_eq!(rx.try_recv().unwrap()["event"], "run.finished");
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn request_kinds_follow_reference_exclusions() {
+        for (kind, expected) in [
+            ("user_input", true),
+            ("command", true),
+            ("file-change", true),
+            ("dynamic_tool_call", false),
+            ("auth_refresh", false),
+        ] {
+            let mut n = Normalizer::default();
+            let events=n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","activeRunId":"r","pendingRuntimeRequest":{"id":"q","kind":kind,"status":"pending"}}}));
+            assert_eq!(events.iter().any(|e| e.kind == "request.opened"), expected);
+        }
     }
 }

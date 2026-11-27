@@ -133,6 +133,34 @@ impl Normalizer {
                     "Thread first observed".into(),
                 ));
             }
+            let previous_request = prev
+                .as_ref()
+                .and_then(|p| p["pendingRuntimeRequest"]["id"].as_str());
+            let request = &t["pendingRuntimeRequest"];
+            if let Some(request_id) = request["id"].as_str()
+                && previous_request != Some(request_id)
+                && !matches!(
+                    request["kind"].as_str(),
+                    Some("dynamic_tool_call" | "auth_refresh")
+                )
+                && request["status"].as_str().is_none_or(|s| s == "pending")
+                && request["responseCapability"]["type"] != "not_resumable"
+            {
+                let mut opened = v.clone();
+                opened["run_id"] = t["activeRunId"]
+                    .as_str()
+                    .or_else(|| t["latestRunId"].as_str())
+                    .map(Value::from)
+                    .unwrap_or(Value::Null);
+                opened["request_id"] = Value::from(request_id);
+                opened["episode_id"] = Value::from(format!("{:016x}", rand::random::<u64>()));
+                out.push(self.event(
+                    "request.opened",
+                    &opened,
+                    id.clone(),
+                    "Thread needs user input".into(),
+                ));
+            }
             let p = prev.unwrap_or(Value::Null);
             {
                 for (field, event) in [

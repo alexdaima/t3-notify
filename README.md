@@ -156,3 +156,22 @@ Webhook bodies additionally carry `final_status`, `run_ordinal`, `pr_url`, and
 Live final outcomes are deduplicated persistently by thread/run across final status
 changes; existing state files remain compatible. Local logging runs before webhook
 filtering and deduplication, so suppressed/replayed events are still visible locally.
+
+
+## Needs-input episodes
+
+Live `thread.updated` items with a newly present/changed `pendingRuntimeRequest.id`
+also POST `event: "request.opened"`, `status: "needs_input"`. This follows the T3
+Tots runtime-request signal rather than interpreting `waiting` as user input.
+`user_input` covers questions/prompts; approval requests use the same pending
+request field. Plan confirmation triggers only when T3 exposes a pending request.
+Internal `dynamic_tool_call` / `auth_refresh` requests, resolved requests, and
+`responseCapability.type: "not_resumable"` are excluded, as in the reference.
+Snapshots/projections do not open input episodes or send webhooks.
+
+Active request identities persist across restart. Repeated events for the same
+thread/run/request do not send again; clearing the pending request on resume closes
+the episode, so a subsequent input request sends once again, even within the same
+run. Each input payload has `request_id` and `episode_id`. Input dedupe is separate
+from terminal run-outcome dedupe; completion/failure can still send afterwards.
+All webhooks now include a router-friendly `status` field.

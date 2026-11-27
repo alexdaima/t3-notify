@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 pub struct History {
     pub last_alive: i64,
     seen: BTreeMap<String, i64>,
+    input_active: BTreeMap<String, String>,
     path: Option<PathBuf>,
 }
 impl History {
@@ -21,6 +22,8 @@ impl History {
                 let v: Value = serde_json::from_slice(&bytes)?;
                 state.last_alive = v["last_alive"].as_i64().unwrap_or(0);
                 state.seen = serde_json::from_value(v["seen"].clone())?;
+                state.input_active =
+                    serde_json::from_value(v.get("input_active").cloned().unwrap_or(json!({})))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -43,7 +46,7 @@ impl History {
             let mut file = options.open(&tmp)?;
             use std::io::Write;
             file.write_all(
-                json!({"last_alive":self.last_alive,"seen":self.seen})
+                json!({"last_alive":self.last_alive,"seen":self.seen,"input_active":self.input_active})
                     .to_string()
                     .as_bytes(),
             )?;
@@ -62,6 +65,31 @@ impl History {
         }
     }
     pub fn accept(&mut self, event: &Event) -> bool {
+        if matches!(
+            event.kind.as_str(),
+            "thread.updated" | "thread.removed" | "thread.archived"
+        ) && event.payload["thread"]["pendingRuntimeRequest"].is_null()
+            && let Some(thread) = &event.thread_id
+            && self.input_active.remove(thread).is_some()
+            && self.save().is_err()
+        {
+            tracing::warn!("Cannot persist input episode state");
+        }
+        if event.kind == "request.opened" {
+            let Some(thread) = &event.thread_id else {
+                return false;
+            };
+            let identity =
+                json!([event.payload["run_id"], event.payload["request_id"]]).to_string();
+            if self.input_active.get(thread) == Some(&identity) {
+                return false;
+            }
+            self.input_active.insert(thread.clone(), identity);
+            if self.save().is_err() {
+                tracing::warn!("Cannot persist input episode state");
+            }
+            return true;
+        }
         if event.kind != "run.status.changed" || event.payload["source"] == "projection" {
             return true;
         }
