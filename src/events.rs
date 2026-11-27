@@ -63,7 +63,7 @@ impl Normalizer {
                     continue;
                 }
                 let id = string(thread, "id");
-                let mut v = serde_json::json!({"thread":thread,"run_id":run["id"],"old_status":null,"new_status":status});
+                let mut v = serde_json::json!({"thread":thread,"run_id":run["id"],"old_status":null,"new_status":status,"source":"projection"});
                 if let Some(at) = at {
                     v["timestamp"] = Value::from(at);
                 }

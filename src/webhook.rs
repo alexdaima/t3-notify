@@ -1,4 +1,4 @@
-use crate::events::{Event, EventSink, TerminalSink};
+use crate::events::{Event, EventSink};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::PathBuf, time::Duration};
@@ -6,24 +6,37 @@ use tokio::sync::mpsc;
 
 pub struct WebhookSink {
     queue: Option<mpsc::Sender<Value>>,
-    statuses: HashSet<String>,
 }
 fn payload(e: &Event) -> Option<Value> {
-    if e.kind != "run.status.changed" {
+    if e.kind != "run.status.changed" || e.payload["source"] == "projection" {
         return None;
     }
+    let status = e.payload["new_status"].as_str()?;
+    let outcome = match status {
+        "completed" | "settled" => "run.finished",
+        "failed" => "run.failed",
+        _ => return None,
+    };
+    let thread = &e.payload["thread"];
+    let known = |field: &str| {
+        e.payload
+            .get(field)
+            .or_else(|| thread.get(field))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     Some(
-        json!({"event":e.kind,"thread_id":e.thread_id,"title":e.title,
+        json!({"event":outcome,"thread_id":e.thread_id,"title":e.title,
         "project_id":e.project_id,"project":e.project,"timestamp":e.timestamp,
         "old_status":e.payload["old_status"],"new_status":e.payload["new_status"],
-        "run_id":e.payload["run_id"],"summary":e.summary}),
+        "run_id":e.payload["run_id"],"final_status":status,"run_ordinal":thread.get("latestRunOrdinal").or_else(||thread.get("runOrdinal")).cloned().unwrap_or_else(||known("ordinal")),"pr_url":thread.get("prUrl").or_else(||thread.get("pullRequestUrl")).cloned().unwrap_or_else(||known("pr_url")),"needs_input":thread.get("pendingRuntimeRequest").cloned().unwrap_or_else(||known("needs_input")),"summary":e.summary}),
     )
 }
 fn key(v: &Value) -> Option<(String, String)> {
     Some((
         v["thread_id"].as_str()?.into(),
         match v["run_id"].as_str() {
-            Some(run) => format!("run:{}", json!([run, v["new_status"]])),
+            Some(run) => format!("run:{run}"),
             None => format!("fallback:{}", json!([v["new_status"], v["timestamp"]])),
         },
     ))
@@ -126,24 +139,9 @@ impl WebhookSink {
         let auth = std::env::var("T3_NOTIFY_WEBHOOK_AUTH")
             .ok()
             .or_else(|| file["auth"].as_str().map(str::to_owned));
-        let statuses: HashSet<String> = if let Ok(s) = std::env::var("T3_NOTIFY_WEBHOOK_STATUSES") {
-            s.split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else if let Some(a) = file["statuses"].as_array() {
-            a.iter()
-                .filter_map(|s| s.as_str().map(str::to_owned))
-                .collect()
-        } else {
-            ["completed".into()].into()
-        };
         let (tx, mut rx) = mpsc::channel::<Value>(256);
         if !dry_run && url.is_none() {
-            return Ok(Self {
-                queue: None,
-                statuses,
-            });
+            return Ok(Self { queue: None });
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -239,20 +237,14 @@ impl WebhookSink {
                 }
             }
         });
-        Ok(Self {
-            queue: Some(tx),
-            statuses,
-        })
+        Ok(Self { queue: Some(tx) })
     }
     fn accepts(&self, v: &Value) -> bool {
-        v["new_status"]
-            .as_str()
-            .is_some_and(|s| self.statuses.contains(s))
+        matches!(v["event"].as_str(), Some("run.finished" | "run.failed"))
     }
 }
 impl EventSink for WebhookSink {
     fn handle(&self, event: &Event) {
-        TerminalSink.handle(event);
         if let Some(v) = payload(event)
             && self.accepts(&v)
             && let Some(queue) = &self.queue
@@ -280,14 +272,11 @@ mod tests {
         let v = payload(&e).unwrap();
         assert_eq!(
             v,
-            json!({"event":"run.status.changed","thread_id":"t","title":"Title","project_id":null,"project":null,"timestamp":null,"old_status":"running","new_status":"completed","run_id":"r","summary":"done"})
+            json!({"event":"run.finished","thread_id":"t","title":"Title","project_id":null,"project":null,"timestamp":null,"old_status":"running","new_status":"completed","run_id":"r","final_status":"completed","run_ordinal":null,"pr_url":null,"needs_input":null,"summary":"done"})
         );
-        let sink = WebhookSink {
-            queue: None,
-            statuses: ["completed".into()].into(),
-        };
+        let sink = WebhookSink { queue: None };
         assert!(sink.accepts(&v));
-        assert!(!sink.accepts(&json!({"new_status":"failed"})));
+        assert!(sink.accepts(&json!({"event":"run.failed","new_status":"failed"})));
         let mut seen = HashSet::new();
         assert!(seen.insert(key(&v).unwrap()));
         assert!(!seen.insert(key(&v).unwrap()));
@@ -310,10 +299,7 @@ mod regression_tests {
             .unwrap();
         let v = payload(e).unwrap();
         assert_eq!(v["run_id"], Value::Null);
-        let sink = WebhookSink {
-            queue: None,
-            statuses: ["completed".into()].into(),
-        };
+        let sink = WebhookSink { queue: None };
         let mut sent = HashSet::new();
         let mut deliveries = Vec::new();
         for _ in 0..2 {
@@ -367,5 +353,62 @@ mod diagnostic_tests {
         assert!(!excerpt.contains("test-value"));
         assert!(!excerpt.contains("private=value"));
         assert!(safe_excerpt(&"x".repeat(300), "", &url).chars().count() == 200);
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    #[tokio::test]
+    async fn only_live_outcomes_enter_delivery_queue() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let sink = WebhookSink { queue: Some(tx) };
+        let mut e = Event {
+            kind: "run.status.changed".into(),
+            thread_id: Some("t".into()),
+            title: Some("Title".into()),
+            project_id: Some("p".into()),
+            project: Some("Project".into()),
+            timestamp: Some("2026-11-27T00:00:00Z".into()),
+            summary: "test".into(),
+            payload: json!({"run_id":"r","thread":{"latestRunOrdinal":7,"prUrl":"https://example.invalid/pr/1","pendingRuntimeRequest":{"kind":"question"}}}),
+        };
+        for status in ["running", "preparing", "starting", "waiting", "cancelled"] {
+            e.payload["new_status"] = json!(status);
+            sink.handle(&e);
+        }
+        e.payload["new_status"] = json!("completed");
+        for kind in [
+            "thread.updated",
+            "run.started",
+            "run.changed",
+            "thread.created",
+        ] {
+            e.kind = kind.into();
+            sink.handle(&e);
+        }
+        e.kind = "run.status.changed".into();
+        e.payload["source"] = json!("projection");
+        for status in ["completed", "failed"] {
+            e.payload["new_status"] = json!(status);
+            sink.handle(&e);
+        }
+        assert!(rx.try_recv().is_err());
+        e.payload["source"] = Value::Null;
+        for (status, kind) in [
+            ("completed", "run.finished"),
+            ("settled", "run.finished"),
+            ("failed", "run.failed"),
+        ] {
+            e.payload["new_status"] = json!(status);
+            sink.handle(&e);
+            let v = rx.try_recv().unwrap();
+            assert_eq!(v["event"], kind);
+            assert_eq!(v["final_status"], status);
+            assert_eq!(v["run_ordinal"], 7);
+            assert_eq!(v["needs_input"]["kind"], "question");
+            assert!(!v["pr_url"].is_null());
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

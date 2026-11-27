@@ -1,5 +1,5 @@
 //! Persist only dedupe identities and the connected-session watermark, never payloads.
-use crate::events::{Event, EventSink};
+use crate::events::{Event, EventSink, TerminalSink};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
@@ -62,17 +62,21 @@ impl History {
         }
     }
     pub fn accept(&mut self, event: &Event) -> bool {
-        if event.kind != "run.status.changed" {
+        if event.kind != "run.status.changed" || event.payload["source"] == "projection" {
             return true;
         }
         let status = event.payload["new_status"].as_str().unwrap_or("");
-        if !matches!(status, "completed" | "failed" | "cancelled" | "canceled") {
+        if !matches!(status, "completed" | "settled" | "failed") {
             return true;
         }
         let key = json!([
             event.thread_id,
             event.payload["run_id"],
-            status,
+            if event.payload["run_id"].is_null() {
+                Some(status)
+            } else {
+                None
+            },
             if event.payload["run_id"].is_null() {
                 event.timestamp.clone()
             } else {
@@ -80,7 +84,15 @@ impl History {
             }
         ])
         .to_string();
-        if self.seen.contains_key(&key) {
+        // Honor keys written by the earlier thread/run/status schema as well.
+        let legacy_seen = !event.payload["run_id"].is_null()
+            && self.seen.keys().any(|key| {
+                serde_json::from_str::<Value>(key).ok().is_some_and(|v| {
+                    v[0] == serde_json::to_value(&event.thread_id).unwrap_or(Value::Null)
+                        && v[1] == event.payload["run_id"]
+                })
+            });
+        if legacy_seen || self.seen.contains_key(&key) {
             return false;
         }
         self.seen.insert(key, chrono::Utc::now().timestamp());
@@ -96,13 +108,14 @@ pub struct DurableSink<S> {
 }
 impl<S: EventSink> EventSink for DurableSink<S> {
     fn handle(&self, event: &Event) {
+        TerminalSink.handle(event);
         if self.history.lock().unwrap().accept(event) {
             self.sink.handle(event);
             if event.kind == "run.status.changed" {
                 let status = event.payload["new_status"].as_str().unwrap_or("");
                 let name = match status {
                     "running" | "starting" => Some("run.started"),
-                    "completed" => Some("run.finished"),
+                    "completed" | "settled" => Some("run.finished"),
                     "failed" => Some("run.failed"),
                     "cancelled" | "canceled" => Some("run.cancelled"),
                     _ => None,
@@ -119,6 +132,24 @@ impl<S: EventSink> EventSink for DurableSink<S> {
 mod tests {
     use super::*;
     use crate::events::Normalizer;
+    #[test]
+    fn projection_does_not_consume_live_outcome_and_final_statuses_share_key() {
+        let mut n = Normalizer::default();
+        let events = n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","latestRunId":"r","status":"completed"}}));
+        let mut event = events
+            .into_iter()
+            .find(|e| e.kind == "run.status.changed")
+            .unwrap();
+        let mut h = History::default();
+        event.payload["source"] = json!("projection");
+        assert!(h.accept(&event));
+        event.payload["source"] = Value::Null;
+        assert!(h.accept(&event));
+        event.payload["new_status"] = json!("settled");
+        assert!(!h.accept(&event));
+        event.payload["new_status"] = json!("failed");
+        assert!(!h.accept(&event));
+    }
     #[test]
     fn persists_end_keys_across_restart() {
         let path =

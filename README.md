@@ -90,19 +90,21 @@ credentials in source control or paste them into logs. With no webhook URL the
 service continues as a terminal logger.
 
 Alternatively create `~/.t3-notify/webhook.json` outside this repository, with JSON
-string fields `url` and `auth`, and optional `statuses` (an array of status strings).
+string fields `url` and `auth`, (no status list is required).
 On Unix, run `chmod 600 ~/.t3-notify/webhook.json`; other permissions are rejected.
-Environment values override file fields. `T3_NOTIFY_WEBHOOK_STATUSES` is a comma
-separated list and defaults to `completed` when neither source sets statuses.
+Environment values override file fields. Legacy `T3_NOTIFY_WEBHOOK_STATUSES` and config `statuses` are ignored: webhook
+routing is fixed to live completed/settled and failed run outcomes.
 
 Run `cargo run -- --token-file /path/to/t3-tots/token --dry-run` to print the JSON
 payload without sending HTTP requests. Dry-run also works without webhook credentials.
 Trigger a status transition to a configured status and inspect the printed payload.
 Payload fields are `event`, `thread_id`, `title`, `project_id`, `project`, `timestamp`,
 `old_status`, `new_status`, `run_id`, and `summary`. Missing metadata is JSON null.
-Only `run.status.changed` events with a configured new status are forwarded.
+Only live `run.status.changed` events reaching completed/settled or failed are
+forwarded as `run.finished` or `run.failed`. Projection/startup/catch-up events
+remain local logs and never enter the delivery queue.
 This uses the shell's exact status strings; a shell transition to `idle` does not
-count as `completed`. Configure statuses for your server's observed values.
+count as `completed`. Running/preparing/starting/waiting and cancelled statuses are never forwarded.
 
 Delivery runs on a bounded queue (256 items), with a 15 second request timeout,
 5 attempts and backoff of 1, 2, 4, 8 seconds. Redirects are disabled to protect the
@@ -148,3 +150,9 @@ title, auth, or token is stored. Run-end emission is deduplicated across reconne
 and process restarts, including dry-run emissions. This tracks emitted events, not
 confirmed webhook deliveries: an interrupted or exhausted webhook send is not a
 durable outbox. Run a single service instance per state file.
+
+Webhook bodies additionally carry `final_status`, `run_ordinal`, `pr_url`, and
+`needs_input` (the pending request when known). Unavailable metadata is null.
+Live final outcomes are deduplicated persistently by thread/run across final status
+changes; existing state files remain compatible. Local logging runs before webhook
+filtering and deduplication, so suppressed/replayed events are still visible locally.
