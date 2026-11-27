@@ -44,7 +44,7 @@ and trigger a question or approval in T3 Code. Observe `thread.updated`,
 `run.status.changed`, `run.changed`, and `request.changed` entries with thread ID,
 title, project, timestamp (when supplied), and a bounded summary. Stop/restart T3
 Code to check automatic reconnect and a fresh snapshot. Failed connections retry
-with exponential backoff from 1 to 30 seconds. Check token validity and URL if
+with exponential backoff from 1 to 60 seconds with jitter. Check token validity and URL if
 connections repeatedly fail. Authentication errors deliberately omit raw headers.
 
 The tracing prefix is local receipt time; the timestamp field is the server event
@@ -71,11 +71,11 @@ shell event types. A newly observed thread is logged as `thread.created`; initia
 snapshot threads are not reported as newly created. Full message text, detailed
 errors, and all request details are not supplied by this shell subscription. T3
 Tots additionally fetches `/api/orchestration/threads/{id}` for detailed projections;
-this first implementation logs shell summaries only. It does not claim a full
+this service also reads run projections for catch-up. It does not claim a full
 message stream. New raw event kinds are forwarded to the sink automatically.
 
-Reconnects refresh current state, not historical events: changes while disconnected
-can be missed and snapshots repeat. No durable replay/delivery guarantee is provided.
+Reconnects refresh current state and inspect run projections for catch-up (see below).
+Messages are not replayed; webhook delivery is not durable.
 
 `events::Normalizer` converts shell values to `Event` (routing metadata plus original
 JSON). `EventSink` isolates handling; `TerminalSink` is the initial implementation.
@@ -112,12 +112,39 @@ values are never logged. A pasted `Authorization:` prefix is stripped case-insen
 and surrounding whitespace/newlines are trimmed. Requests use application/json.
 HTTP 4xx responses other than 429 are not retried. A full
 queue drops events with a warning. Success is deduplicated by thread and run ID
-for the process lifetime, including reconnects. Run IDs are recovered from latestRunId / activeRunId in the current or preceding
+in memory at delivery, with persistent run-end emission deduplication below. Run IDs are recovered from latestRunId / activeRunId in the current or preceding
 thread snapshot. Without a run ID, deduplication uses thread ID, new status and
 event timestamp; run_id is null in the payload. Only missing thread IDs are skipped.
 If both run ID and timestamp are absent, repeated identical thread/status events
 share a fallback key for the process lifetime.
-Deduplication is in memory and resets at restart. Retry after an ambiguous network
+Run-end emission deduplication persists across restarts (see below). Retry after an ambiguous network
 failure can repeat a POST already accepted by the receiver; receivers should also
 use thread_id + run_id for idempotency. Exhausted failures are logged and dropped.
 Ctrl-C exits immediately and does not drain queued deliveries.
+
+## Live subscription and catch-up
+
+Each connection sends exactly one shell subscription. Only its first snapshot
+seeds threads; later snapshots refresh project names without discarding thread state.
+Thread updates are processed as they arrive and lifecycle logs include `run.started`,
+`run.finished`, `run.failed`, and `run.cancelled`. Removed/archived threads leave the cache.
+Chunks are acknowledged before handling their values. Ping/Pong and a 25-second
+heartbeat detect silent connections (75 seconds); reconnect backoff has jitter
+and grows to a 60-second cap. Connection-owned background tasks are cancelled on
+close and their results carry a connection generation.
+
+Background projection reads (at most eight concurrent requests) inspect run history
+on the initial snapshot and thread updates, without blocking live shell events.
+On reconnect they replay ends since the previous last-alive watermark minus two
+minutes. First startup uses a two-minute window. Failed runs count even without a
+start timestamp, including older failures not previously recorded. Projection errors
+are retried by subsequent updates/reconnects. Catch-up requires permission to read
+`/api/orchestration/threads/{id}`; it does not replay messages.
+
+`~/.t3-notify/events-state.json` stores the last-alive watermark and dedupe identities
+(thread + run + final status; timestamp fallback without a run ID). Writes are atomic,
+with Unix mode 0600 for newly created files; keys expire after 14 days. No payload,
+title, auth, or token is stored. Run-end emission is deduplicated across reconnects
+and process restarts, including dry-run emissions. This tracks emitted events, not
+confirmed webhook deliveries: an interrupted or exhausted webhook send is not a
+durable outbox. Run a single service instance per state file.

@@ -31,15 +31,55 @@ impl EventSink for TerminalSink {
 pub struct Normalizer {
     threads: HashMap<String, Value>,
     projects: HashMap<String, String>,
+    snapshot_seen: bool,
 }
 fn string(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().map(str::to_owned)
 }
 impl Normalizer {
+    pub fn snapshot_seen(&self) -> bool {
+        self.snapshot_seen
+    }
+    pub fn projection(&self, thread: &Value, projection: &Value, since: i64) -> Vec<Event> {
+        let mut out = Vec::new();
+        if !self
+            .threads
+            .contains_key(thread["id"].as_str().unwrap_or(""))
+        {
+            return out;
+        }
+        if let Some(runs) = projection["runs"].as_array() {
+            for run in runs {
+                let status = run["status"].as_str().unwrap_or("");
+                if !matches!(status, "completed" | "failed" | "cancelled" | "canceled") {
+                    continue;
+                }
+                let at = string(run, "completedAt").or_else(|| string(run, "updatedAt"));
+                let seconds = at
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.timestamp());
+                if status != "failed" && (since <= 0 || seconds.is_some_and(|t| t < since)) {
+                    continue;
+                }
+                let id = string(thread, "id");
+                let mut v = serde_json::json!({"thread":thread,"run_id":run["id"],"old_status":null,"new_status":status});
+                if let Some(at) = at {
+                    v["timestamp"] = Value::from(at);
+                }
+                out.push(self.event(
+                    "run.status.changed",
+                    &v,
+                    id,
+                    format!("Run {status} (projection)"),
+                ));
+            }
+        }
+        out
+    }
     pub fn apply(&mut self, v: &Value) -> Vec<Event> {
         let kind = v["kind"].as_str().unwrap_or("unknown");
         if kind == "snapshot" {
-            self.threads.clear();
             if let Some(projects) = v["snapshot"]["projects"].as_array() {
                 for p in projects {
                     if let (Some(id), Some(title)) = (string(p, "id"), string(p, "title")) {
@@ -47,6 +87,10 @@ impl Normalizer {
                     }
                 }
             }
+            if self.snapshot_seen {
+                return vec![];
+            }
+            self.snapshot_seen = true;
             if let Some(threads) = v["snapshot"]["threads"].as_array() {
                 for t in threads {
                     if let Some(id) = string(t, "id") {
@@ -69,6 +113,12 @@ impl Normalizer {
         }
         let id = string(&v["thread"], "id").or_else(|| string(v, "threadId"));
         let mut out = Vec::new();
+        if v["location"] == "archive" {
+            if let Some(id) = &id {
+                self.threads.remove(id);
+            }
+            return vec![self.event("thread.archived", v, id, "Thread archived".into())];
+        }
         if kind == "thread.updated" {
             let t = &v["thread"];
             let prev = id.as_ref().and_then(|id| self.threads.get(id)).cloned();
@@ -83,13 +133,16 @@ impl Normalizer {
                     "Thread first observed".into(),
                 ));
             }
-            if let Some(p) = prev {
+            let p = prev.unwrap_or(Value::Null);
+            {
                 for (field, event) in [
                     ("status", "run.status.changed"),
                     ("activeRunId", "run.changed"),
                     ("pendingRuntimeRequest", "request.changed"),
                 ] {
-                    if p[field] != t[field] {
+                    if p[field] != t[field]
+                        || (field == "status" && p["latestRunId"] != t["latestRunId"])
+                    {
                         let mut payload = v.clone();
                         payload["old_status"] = p["status"].clone();
                         payload["new_status"] = t["status"].clone();
@@ -129,7 +182,10 @@ impl Normalizer {
         out
     }
     fn event(&self, kind: &str, v: &Value, id: Option<String>, summary: String) -> Event {
-        let t = id.as_ref().and_then(|i| self.threads.get(i));
+        let t = id
+            .as_ref()
+            .and_then(|i| self.threads.get(i))
+            .or_else(|| v.get("thread"));
         let project_id = t
             .and_then(|t| string(t, "projectId"))
             .or_else(|| string(v, "projectId"));
@@ -171,6 +227,29 @@ mod tests {
                 .title
                 .as_deref(),
             Some("Hello")
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn refresh_preserves_threads_and_failure_without_start() {
+        let mut n = Normalizer::default();
+        n.apply(&json!({"kind":"snapshot","snapshot":{"threads":[{"id":"t","title":"Title","status":"running","activeRunId":"r"}]}}));
+        assert!(
+            n.apply(&json!({"kind":"snapshot","snapshot":{"threads":[]}}))
+                .is_empty()
+        );
+        let end = n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","title":"Title","status":"completed","latestRunId":"r"}}));
+        assert!(!end.iter().any(|e| e.kind == "thread.created"));
+        assert!(end.iter().any(|e| e.kind == "run.status.changed"));
+        let projection = json!({"runs":[{"id":"failed-run","status":"failed","startedAt":null}]});
+        assert_eq!(
+            n.projection(&json!({"id":"t"}), &projection, 0)[0].payload["new_status"],
+            "failed"
         );
     }
 }

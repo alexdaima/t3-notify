@@ -1,0 +1,138 @@
+//! Persist only dedupe identities and the connected-session watermark, never payloads.
+use crate::events::{Event, EventSink};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+
+#[derive(Default)]
+pub struct History {
+    pub last_alive: i64,
+    seen: BTreeMap<String, i64>,
+    path: Option<PathBuf>,
+}
+impl History {
+    pub fn load(path: PathBuf) -> Result<Self> {
+        let mut state = Self {
+            path: Some(path.clone()),
+            ..Self::default()
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let v: Value = serde_json::from_slice(&bytes)?;
+                state.last_alive = v["last_alive"].as_i64().unwrap_or(0);
+                state.seen = serde_json::from_value(v["seen"].clone())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(state)
+    }
+    fn save(&mut self) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.seen.retain(|_, time| *time > now - 14 * 86400);
+        if let Some(path) = &self.path {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let tmp = path.with_extension("tmp");
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            use std::io::Write;
+            file.write_all(
+                json!({"last_alive":self.last_alive,"seen":self.seen})
+                    .to_string()
+                    .as_bytes(),
+            )?;
+            file.sync_all()?;
+            std::fs::rename(tmp, path)?;
+        }
+        Ok(())
+    }
+    pub fn alive(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        if now - self.last_alive >= 5 {
+            self.last_alive = now;
+            if self.save().is_err() {
+                tracing::warn!("Cannot persist listener watermark");
+            }
+        }
+    }
+    pub fn accept(&mut self, event: &Event) -> bool {
+        if event.kind != "run.status.changed" {
+            return true;
+        }
+        let status = event.payload["new_status"].as_str().unwrap_or("");
+        if !matches!(status, "completed" | "failed" | "cancelled" | "canceled") {
+            return true;
+        }
+        let key = json!([
+            event.thread_id,
+            event.payload["run_id"],
+            status,
+            if event.payload["run_id"].is_null() {
+                event.timestamp.clone()
+            } else {
+                None
+            }
+        ])
+        .to_string();
+        if self.seen.contains_key(&key) {
+            return false;
+        }
+        self.seen.insert(key, chrono::Utc::now().timestamp());
+        if self.save().is_err() {
+            tracing::warn!("Cannot persist run dedupe state");
+        }
+        true
+    }
+}
+pub struct DurableSink<S> {
+    pub sink: S,
+    pub history: Mutex<History>,
+}
+impl<S: EventSink> EventSink for DurableSink<S> {
+    fn handle(&self, event: &Event) {
+        if self.history.lock().unwrap().accept(event) {
+            self.sink.handle(event);
+            if event.kind == "run.status.changed" {
+                let status = event.payload["new_status"].as_str().unwrap_or("");
+                let name = match status {
+                    "running" | "starting" => Some("run.started"),
+                    "completed" => Some("run.finished"),
+                    "failed" => Some("run.failed"),
+                    "cancelled" | "canceled" => Some("run.cancelled"),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    tracing::info!(event = name, thread = ?event.thread_id, run = ?event.payload["run_id"], "Run lifecycle");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Normalizer;
+    #[test]
+    fn persists_end_keys_across_restart() {
+        let path =
+            std::env::temp_dir().join(format!("t3-notify-state-{}.json", rand::random::<u64>()));
+        let mut n = Normalizer::default();
+        let events = n.apply(&json!({"kind":"thread.updated","thread":{"id":"test-thread","latestRunId":"test-run","status":"failed"}}));
+        let event = events
+            .iter()
+            .find(|e| e.kind == "run.status.changed")
+            .unwrap();
+        let mut history = History::load(path.clone()).unwrap();
+        assert!(history.accept(event));
+        assert!(!history.accept(event));
+        assert!(!History::load(path.clone()).unwrap().accept(event));
+        std::fs::remove_file(path).unwrap();
+    }
+}

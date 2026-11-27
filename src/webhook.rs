@@ -23,7 +23,7 @@ fn key(v: &Value) -> Option<(String, String)> {
     Some((
         v["thread_id"].as_str()?.into(),
         match v["run_id"].as_str() {
-            Some(run) => format!("run:{run}"),
+            Some(run) => format!("run:{}", json!([run, v["new_status"]])),
             None => format!("fallback:{}", json!([v["new_status"], v["timestamp"]])),
         },
     ))
