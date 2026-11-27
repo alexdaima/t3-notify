@@ -8,12 +8,16 @@ pub struct WebhookSink {
     queue: Option<mpsc::Sender<Value>>,
 }
 fn payload(e: &Event) -> Option<Value> {
-    if !matches!(e.kind.as_str(), "run.status.changed" | "request.opened")
-        || e.payload["source"] == "projection"
+    if !matches!(
+        e.kind.as_str(),
+        "run.status.changed" | "request.opened" | "pr.checks_passed"
+    ) || e.payload["source"] == "projection"
     {
         return None;
     }
-    let status = if e.kind == "request.opened" {
+    let status = if e.kind == "pr.checks_passed" {
+        "checks_passed"
+    } else if e.kind == "request.opened" {
         "needs_input"
     } else {
         e.payload["new_status"].as_str()?
@@ -22,6 +26,7 @@ fn payload(e: &Event) -> Option<Value> {
         "completed" | "settled" => "run.finished",
         "failed" => "run.failed",
         "needs_input" => "request.opened",
+        "checks_passed" => "pr.checks_passed",
         _ => return None,
     };
     let thread = &e.payload["thread"];
@@ -36,10 +41,16 @@ fn payload(e: &Event) -> Option<Value> {
         json!({"event":outcome,"thread_id":e.thread_id,"title":e.title,
         "project_id":e.project_id,"project":e.project,"timestamp":e.timestamp,
         "old_status":e.payload["old_status"],"new_status":e.payload["new_status"],
-        "run_id":e.payload["run_id"],"final_status":status,"status":status,"request_id":e.payload["request_id"],"episode_id":e.payload["episode_id"],"run_ordinal":thread.get("latestRunOrdinal").or_else(||thread.get("runOrdinal")).cloned().unwrap_or_else(||known("ordinal")),"pr_url":thread.get("prUrl").or_else(||thread.get("pullRequestUrl")).cloned().unwrap_or_else(||known("pr_url")),"needs_input":thread.get("pendingRuntimeRequest").cloned().unwrap_or_else(||known("needs_input")),"summary":e.summary}),
+        "run_id":e.payload["run_id"],"final_status":status,"head_sha":e.payload["head_sha"],"status":status,"request_id":e.payload["request_id"],"episode_id":e.payload["episode_id"],"run_ordinal":thread.get("latestRunOrdinal").or_else(||thread.get("runOrdinal")).cloned().unwrap_or_else(||known("ordinal")),"pr_url":e.payload.get("pr_url").cloned().unwrap_or_else(||thread.get("prUrl").or_else(||thread.get("pullRequestUrl")).cloned().unwrap_or(Value::Null)),"needs_input":thread.get("pendingRuntimeRequest").cloned().unwrap_or_else(||known("needs_input")),"summary":e.summary}),
     )
 }
 fn key(v: &Value) -> Option<(String, String)> {
+    if v["status"] == "checks_passed" {
+        return Some((
+            v["pr_url"].as_str()?.into(),
+            format!("checks:{}", v["head_sha"].as_str()?),
+        ));
+    }
     if v["status"] == "needs_input" {
         return Some((
             v["thread_id"].as_str()?.into(),
@@ -255,7 +266,7 @@ impl WebhookSink {
     fn accepts(&self, v: &Value) -> bool {
         matches!(
             v["event"].as_str(),
-            Some("run.finished" | "run.failed" | "request.opened")
+            Some("run.finished" | "run.failed" | "request.opened" | "pr.checks_passed")
         )
     }
 }
@@ -288,7 +299,7 @@ mod tests {
         let v = payload(&e).unwrap();
         assert_eq!(
             v,
-            json!({"event":"run.finished","thread_id":"t","title":"Title","project_id":null,"project":null,"timestamp":null,"old_status":"running","new_status":"completed","run_id":"r","final_status":"completed","status":"completed","request_id":null,"episode_id":null,"run_ordinal":null,"pr_url":null,"needs_input":null,"summary":"done"})
+            json!({"event":"run.finished","thread_id":"t","title":"Title","project_id":null,"project":null,"timestamp":null,"old_status":"running","new_status":"completed","run_id":"r","final_status":"completed","head_sha":null,"status":"completed","request_id":null,"episode_id":null,"run_ordinal":null,"pr_url":null,"needs_input":null,"summary":"done"})
         );
         let sink = WebhookSink { queue: None };
         assert!(sink.accepts(&v));
@@ -492,5 +503,28 @@ mod input_tests {
             let events=n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","activeRunId":"r","pendingRuntimeRequest":{"id":"q","kind":kind,"status":"pending"}}}));
             assert_eq!(events.iter().any(|e| e.kind == "request.opened"), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod checks_payload_tests {
+    use super::*;
+    #[test]
+    fn checks_payload_keeps_head_and_latest_run_metadata() {
+        let mut n = crate::events::Normalizer::default();
+        n.apply(&json!({"kind":"thread.updated","thread":{"id":"t","title":"Title","projectId":"p","latestRunId":"r","latestRunOrdinal":4}}));
+        let e = n
+            .checks_passed(
+                "t",
+                &json!({"headSha":"test-head","url":"https://example.invalid/pr/1"}),
+            )
+            .unwrap();
+        let v = payload(&e).unwrap();
+        assert_eq!(v["status"], "checks_passed");
+        assert_eq!(v["head_sha"], "test-head");
+        assert_eq!(v["run_id"], "r");
+        assert_eq!(v["run_ordinal"], 4);
+        assert_eq!(v["title"], "Title");
+        assert!(key(&v).is_some());
     }
 }

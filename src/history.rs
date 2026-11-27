@@ -75,6 +75,18 @@ impl History {
         {
             tracing::warn!("Cannot persist input episode state");
         }
+        if event.kind == "pr.checks_passed" {
+            let key =
+                json!(["checks", event.payload["pr_url"], event.payload["head_sha"]]).to_string();
+            if self.seen.contains_key(&key) {
+                return false;
+            }
+            self.seen.insert(key, chrono::Utc::now().timestamp());
+            if self.save().is_err() {
+                tracing::warn!("Cannot persist PR head dedupe state");
+            }
+            return true;
+        }
         if event.kind == "request.opened" {
             let Some(thread) = &event.thread_id else {
                 return false;

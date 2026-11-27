@@ -37,6 +37,16 @@ fn string(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().map(str::to_owned)
 }
 impl Normalizer {
+    pub fn checks_passed(&self, id: &str, detail: &Value) -> Option<Event> {
+        let thread = self.threads.get(id)?;
+        let payload = serde_json::json!({"thread":thread,"run_id":thread["latestRunId"],"head_sha":detail["headSha"],"pr_url":detail["url"],"timestamp":chrono::Utc::now().to_rfc3339()});
+        Some(self.event(
+            "pr.checks_passed",
+            &payload,
+            Some(id.into()),
+            "All PR head checks passed".into(),
+        ))
+    }
     pub fn snapshot_seen(&self) -> bool {
         self.snapshot_seen
     }

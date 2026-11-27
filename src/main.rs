@@ -1,3 +1,4 @@
+mod checks;
 mod events;
 mod history;
 mod webhook;
@@ -134,6 +135,7 @@ async fn live_session(
     );
     ws.send(Message::Text(json!({"_tag":"Request","id":"shell","tag":"orchestration.subscribeShell","payload":{},"headers":[]}).to_string().into())).await?;
     let mut normalizer = Normalizer::default();
+    let mut checks = checks::Checks::default();
     let mut projections = tokio::task::JoinSet::new();
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let client = reqwest::Client::builder()
@@ -163,10 +165,18 @@ async fn live_session(
                 for frame in frames {
                     match frame["_tag"].as_str() {
                         Some("Ping") => ws.send(Message::Text(json!({"_tag":"Pong"}).to_string().into())).await?,
+                        Some("Exit") if frame["requestId"].as_str().is_some_and(|s|s.starts_with("checks-")) => {
+                            if let Some(event)=checks.reply(&frame,&normalizer) {sink.handle(&event);}
+                        }
                         Some("Exit" | "Defect") => bail!("Server ended subscription (check protocol/token compatibility)"),
                         Some("Chunk") => {
                             ws.send(Message::Text(json!({"_tag":"Ack","requestId":frame["requestId"]}).to_string().into())).await?;
                             if let Some(values) = frame["values"].as_array() { for v in values {
+                                if v["kind"] == "thread.updated" {
+                                    let mut thread=v["thread"].clone();
+                                    if v["location"] == "archive" {thread["pullRequests"]=json!([]);}
+                                    for request in checks.requests(&thread) {ws.send(Message::Text(request.to_string().into())).await?;}
+                                }
                                 let full = v["kind"] == "snapshot" && !normalizer.snapshot_seen();
                                 for event in normalizer.apply(v) { sink.handle(&event); }
                                 let threads = if full { v["snapshot"]["threads"].as_array().cloned().unwrap_or_default() }

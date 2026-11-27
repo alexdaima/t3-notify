@@ -175,3 +175,30 @@ the episode, so a subsequent input request sends once again, even within the sam
 run. Each input payload has `request_id` and `episode_id`. Input dedupe is separate
 from terminal run-outcome dedupe; completion/failure can still send afterwards.
 All webhooks now include a router-friendly `status` field.
+
+## Linked PR checks passed
+
+On live `thread.updated`, an open `thread.pullRequests[]` link with
+`snapshot.checksState == "passing"` prompts a `pullRequests.detail` RPC on the
+existing T3 WebSocket (`projectId`, `host`, `repository`, `number`, `allowStale: false`).
+No GitHub token or new credential path is introduced. Only a detail response with
+non-empty `headSha` and non-empty `checks` where **every** `checks[].status` is
+`success` produces `event: "pr.checks_passed"`, `status: "checks_passed"`.
+Pending, failed, skipped, neutral, cancelled, empty and unknown check results do
+not qualify. Initial shell snapshots/projection replay do not trigger these POSTs.
+
+The payload carries `head_sha`, `pr_url`, and the latest thread run metadata.
+PR URL + head SHA is deduplicated persistently, independently of runs and input
+episodes. A new head SHA can send again; repeated updates cannot. Unlinked or
+removed threads and superseded detail responses cannot generate a notification.
+Existing 14-day dedupe retention applies. T3's linked-PR refresh cadence determines
+notification latency; this service does not poll GitHub independently.
+
+Compatibility: `ThreadPullRequestSnapshot` includes `checksState` but does not
+include the head SHA. The current upstream
+[PullRequestDetail contract](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/pullRequest.ts)
+includes optional `headSha`. The installed Alpha bundle inspected during development
+has an older detail contract without that field: it will log a compatibility warning
+and skip delivery. Upgrade T3 to a build that returns `headSha` to enable this feature.
+Without that field, safe per-head notification would require a host API lookup;
+no such fallback or additional credentials have been implemented.
