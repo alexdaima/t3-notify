@@ -252,6 +252,34 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn subagent_ids_and_new_fields_preserve_metadata_and_lifecycle() {
+        let mut n = Normalizer::default();
+        n.apply(&json!({"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"mcp-public"}],"threads":[]}}));
+        let thread = json!({"id":"thread:subagent:74653b3bd3b0adb5","title":"/root/review_ci_fix","projectId":"p","status":"running","activeRunId":"r","relationshipToParent":"subagent","parentThreadId":"parent","newField":{"unknown":true}});
+        let events = n.apply(&json!({"kind":"thread.updated","thread":thread}));
+        let created = events.iter().find(|e| e.kind == "thread.created").unwrap();
+        assert_eq!(
+            created.thread_id.as_deref(),
+            Some("thread:subagent:74653b3bd3b0adb5")
+        );
+        assert_eq!(created.project.as_deref(), Some("mcp-public"));
+        assert_eq!(
+            created.payload["thread"]["relationshipToParent"],
+            "subagent"
+        );
+        let future = n.apply(&json!({"kind":"future.event","threadId":thread["id"],"extra":[]}));
+        assert_eq!(future[0].title.as_deref(), Some("/root/review_ci_fix"));
+        let mut finished = thread;
+        finished["status"] = json!("completed");
+        let events = n.apply(&json!({"kind":"thread.updated","thread":finished}));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "run.status.changed" && e.payload["new_status"] == "completed")
+        );
+        assert!(!events.iter().any(|e| e.kind == "thread.created"));
+    }
+    #[test]
     fn snapshot_and_transitions() {
         let mut n = Normalizer::default();
         n.apply(&json!({"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"Project"}],"threads":[{"id":"t","title":"Hello","projectId":"p","status":"running"}]}}));

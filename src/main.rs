@@ -55,10 +55,20 @@ impl Config {
                 [root.join("userdata"), root.join("dev")]
                     .into_iter()
                     .find(|p| p.join("server-runtime.json").exists())
-                    .context("No T3 runtime found; open T3 Code or set --server-url")?
+                    .unwrap_or_else(|| root.join("userdata"))
             };
-            let rt: Value =
-                serde_json::from_str(&std::fs::read_to_string(dir.join("server-runtime.json"))?)?;
+            let runtime_path = dir.join("server-runtime.json");
+            let runtime = match std::fs::read_to_string(&runtime_path) {
+                Ok(runtime) => runtime,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    warn!(
+                        "T3 runtime file missing; trying http://127.0.0.1:3773 (set --server-url for a custom port)"
+                    );
+                    return websocket_url("http://127.0.0.1:3773");
+                }
+                Err(error) => return Err(error).context("Cannot read T3 runtime file"),
+            };
+            let rt: Value = serde_json::from_str(&runtime).context("Invalid T3 runtime JSON")?;
             let host = match rt["host"].as_str().unwrap_or("127.0.0.1") {
                 "0.0.0.0" | "::" => "127.0.0.1",
                 h => h,
@@ -106,6 +116,23 @@ fn websocket_url(base: &str) -> Result<String> {
     url.set_fragment(None);
     Ok(url.into())
 }
+fn disconnect_reason(config: &Config, error: &anyhow::Error) -> String {
+    let mut reason = format!("{error:#}");
+    if let Ok(token) = config.token() {
+        reason = reason.replace(&token, "[REDACTED]");
+    }
+    reason
+}
+fn connection_error(error: tokio_tungstenite::tungstenite::Error) -> anyhow::Error {
+    use tokio_tungstenite::tungstenite::Error;
+    match error {
+        Error::Http(response) => {
+            anyhow::anyhow!("WebSocket handshake rejected: HTTP {}", response.status())
+        }
+        Error::HttpFormat(_) => anyhow::anyhow!("Invalid WebSocket HTTP handshake"),
+        other => anyhow::anyhow!("WebSocket connection failed: {other}"),
+    }
+}
 #[cfg(test)]
 async fn session(config: &Config, sink: &impl EventSink) -> Result<()> {
     live_session(config, sink, 0, 0, || {}).await
@@ -117,7 +144,8 @@ async fn live_session(
     since: i64,
     alive: impl Fn(),
 ) -> Result<()> {
-    let mut request = config.endpoint()?.into_client_request()?;
+    let endpoint = config.endpoint()?;
+    let mut request = endpoint.as_str().into_client_request()?;
     let mut authorization: reqwest::header::HeaderValue =
         format!("Bearer {}", config.token()?).parse()?;
     authorization.set_sensitive(true);
@@ -125,15 +153,25 @@ async fn live_session(
     request
         .headers_mut()
         .insert("x-t3-orchestration-protocol", "2".parse()?);
-    // Do not log request/errors: websocket errors may contain authenticated URLs/headers.
+    // Classify handshake failures without dumping response headers or bodies.
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(request))
         .await?
-        .map_err(|_| anyhow::anyhow!("Connection failed (check server and token)"))?;
+        .map_err(connection_error)?;
     info!(
         generation,
         "Connected; subscribing to orchestration.subscribeShell"
     );
     ws.send(Message::Text(json!({"_tag":"Request","id":"shell","tag":"orchestration.subscribeShell","payload":{},"headers":[]}).to_string().into())).await?;
+    let mut projection_base = url::Url::parse(&endpoint)?;
+    let scheme = if projection_base.scheme() == "wss" {
+        "https"
+    } else {
+        "http"
+    };
+    projection_base
+        .set_scheme(scheme)
+        .map_err(|_| anyhow::anyhow!("Invalid HTTP endpoint"))?;
+    projection_base.set_query(None);
     let mut normalizer = Normalizer::default();
     let mut checks = checks::Checks::default();
     let mut projections = tokio::task::JoinSet::new();
@@ -159,8 +197,11 @@ async fn live_session(
                 let message = message.context("Connection closed")??;
                 last = tokio::time::Instant::now();
                 if normalizer.snapshot_seen() { alive(); }
-                let text = match message { Message::Text(t) => t, Message::Close(_) => bail!("Server closed connection"), Message::Ping(p) => { ws.send(Message::Pong(p)).await?; continue; }, _ => continue };
-                let value: Value = serde_json::from_str(&text).context("Invalid server JSON")?;
+                let text = match message { Message::Text(t) => t, Message::Close(close) => bail!("Server closed connection: {close:?}"), Message::Ping(p) => { ws.send(Message::Pong(p)).await?; continue; }, _ => continue };
+                let value: Value = match serde_json::from_str(&text) {
+                    Ok(value) => value,
+                    Err(error) => { warn!(error = %error, "Skipping invalid server JSON"); continue; }
+                };
                 let frames = match value { Value::Array(a) => a, v => vec![v] };
                 for frame in frames {
                     match frame["_tag"].as_str() {
@@ -168,10 +209,15 @@ async fn live_session(
                         Some("Exit") if frame["requestId"].as_str().is_some_and(|s|s.starts_with("checks-")) => {
                             if let Some(event)=checks.reply(&frame,&normalizer) {sink.handle(&event);}
                         }
-                        Some("Exit" | "Defect") => bail!("Server ended subscription (check protocol/token compatibility)"),
+                        Some("Exit" | "Defect") => bail!("Server ended subscription: {} (request {})", frame["_tag"], frame["requestId"]),
                         Some("Chunk") => {
                             ws.send(Message::Text(json!({"_tag":"Ack","requestId":frame["requestId"]}).to_string().into())).await?;
                             if let Some(values) = frame["values"].as_array() { for v in values {
+                                if v["kind"] == "thread.updated" &&
+                                    (!v["thread"].is_object() || v["thread"]["id"].as_str().is_none()) {
+                                    warn!("Skipping malformed thread.updated item");
+                                    continue;
+                                }
                                 if v["kind"] == "thread.updated" {
                                     let mut thread=v["thread"].clone();
                                     if v["location"] == "archive" {thread["pullRequests"]=json!([]);}
@@ -183,10 +229,7 @@ async fn live_session(
                                     else if v["kind"] == "thread.updated" && v["location"] != "archive" {vec![v["thread"].clone()]} else {vec![]};
                                 for thread in threads {
                                     if let Some(id) = thread["id"].as_str() {
-                                        let mut url = url::Url::parse(&config.endpoint()?)?;
-                                        let scheme = if url.scheme() == "wss" {"https"} else {"http"};
-                                        url.set_scheme(scheme).map_err(|_|anyhow::anyhow!("Invalid HTTP endpoint"))?;
-                                        url.set_query(None);
+                                        let mut url = projection_base.clone();
                                         url.path_segments_mut().map_err(|_|anyhow::anyhow!("Invalid endpoint"))?.clear().extend(["api","orchestration","threads",id]);
                                         let client = client.clone(); let token = config.token()?; let permits = permits.clone();
                                         projections.spawn(async move {
@@ -234,7 +277,7 @@ async fn main() -> Result<()> {
             chrono::Utc::now().timestamp() - 120
         };
         let started = tokio::time::Instant::now();
-        tokio::select! { _ = tokio::signal::ctrl_c() => { info!("Stopping"); return Ok(()); }, result = live_session(&config, &sink, generation, since, || sink.history.lock().unwrap().alive()) => { if result.is_err() { warn!("Disconnected or unavailable; retrying (check server, token, and protocol compatibility)"); } } }
+        tokio::select! { _ = tokio::signal::ctrl_c() => { info!("Stopping"); return Ok(()); }, result = live_session(&config, &sink, generation, since, || sink.history.lock().unwrap().alive()) => { if let Err(error) = result { warn!(error = ?disconnect_reason(&config, &error), "Disconnected or unavailable; retrying"); } } }
         if started.elapsed() > Duration::from_secs(60) {
             delay = 1;
         }
@@ -245,6 +288,59 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn config(home: PathBuf) -> Config {
+        Config {
+            server_url: None,
+            token: Some("test-secret".into()),
+            token_file: None,
+            home: Some(home),
+            dry_run: true,
+        }
+    }
+    #[test]
+    fn missing_runtime_uses_default_and_existing_runtime_keeps_custom_port() {
+        let dir = std::env::temp_dir().join(format!("t3-discovery-{}", rand::random::<u64>()));
+        let config = config(dir.clone());
+        // Regression: the running server can lack server-runtime.json entirely.
+        assert_eq!(
+            config.endpoint().unwrap(),
+            "ws://127.0.0.1:3773/ws?orchestrationProtocol=2"
+        );
+        std::fs::create_dir_all(dir.join("userdata")).unwrap();
+        let runtime = dir.join("userdata/server-runtime.json");
+        std::fs::write(&runtime, r#"{"host":"0.0.0.0","port":4321}"#).unwrap();
+        assert_eq!(
+            config.endpoint().unwrap(),
+            "ws://127.0.0.1:4321/ws?orchestrationProtocol=2"
+        );
+        std::fs::write(&runtime, "invalid").unwrap();
+        assert!(
+            config
+                .endpoint()
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid T3 runtime JSON")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn diagnostics_preserve_causes_without_auth_headers_or_token() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(401)
+            .header("authorization", "Bearer echoed-secret")
+            .body(Some(b"echoed-secret".to_vec()))
+            .unwrap();
+        let error = connection_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
+            response,
+        )));
+        assert_eq!(
+            error.to_string(),
+            "WebSocket handshake rejected: HTTP 401 Unauthorized"
+        );
+        let error = anyhow::anyhow!("cause test-secret").context("socket failure");
+        let reason = disconnect_reason(&config(PathBuf::new()), &error);
+        assert_eq!(reason, "socket failure: cause [REDACTED]");
+    }
     #[test]
     fn urls() {
         assert_eq!(
@@ -258,6 +354,58 @@ mod tests {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+    #[tokio::test]
+    async fn projection_keeps_connected_endpoint_when_runtime_file_disappears() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("t3-runtime-loss-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("server-runtime.json");
+        std::fs::write(
+            &runtime,
+            json!({"host":"127.0.0.1","port":address.port()}).to_string(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            std::fs::remove_file(runtime).unwrap();
+            ws.send(Message::Text(json!({"_tag":"Chunk","requestId":"shell","values":[
+                {"kind":"snapshot","snapshot":{"threads":[]}},
+                {"kind":"thread.updated","thread":{"id":"thread:subagent:74653b3bd3b0adb5","status":"running"}}
+            ]}).to_string().into())).await.unwrap();
+            // Projection must still use this server, despite the missing discovery file.
+            let (mut http, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let length = http.read(&mut buffer).await.unwrap();
+            let request = std::str::from_utf8(&buffer[..length]).unwrap();
+            assert!(request.starts_with("GET /api/orchestration/threads/"));
+            assert!(request.contains("74653b3bd3b0adb5"));
+            http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"projection\":{}}").await.unwrap();
+            ws.close(None).await.unwrap();
+        });
+        struct Ignore;
+        impl EventSink for Ignore {
+            fn handle(&self, _: &events::Event) {}
+        }
+        let config = Config {
+            server_url: None,
+            token: Some("test-token".into()),
+            token_file: None,
+            home: Some(dir.clone()),
+            dry_run: true,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let error = session(&config, &Ignore).await.unwrap_err();
+            assert!(error.to_string().contains("Server closed connection"));
+            server.await.unwrap();
+        })
+        .await;
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+    }
     #[tokio::test]
     #[allow(clippy::result_large_err)] // Tungstenite handshake callback fixes this error type.
     async fn subscribes_acknowledges_and_answers_ping() {
@@ -280,7 +428,13 @@ mod protocol_tests {
             let request: Value = serde_json::from_str(&request).unwrap();
             assert_eq!(request["tag"], "orchestration.subscribeShell");
             ws.send(Message::Text(json!([{ "_tag":"Ping" }, {"_tag":"Chunk","requestId":"shell","values":[{"kind":"snapshot","snapshot":{"threads":[]}}]}]).to_string().into())).await.unwrap();
+            ws.send(Message::Text("{invalid JSON".into()))
+                .await
+                .unwrap();
             ws.send(Message::Text(json!({"_tag":"Chunk","requestId":"shell","values":[
+                {"kind":"thread.updated","location":"archive","thread":[]},
+                {"kind":"thread.updated","thread":{"id":"thread:subagent:74653b3bd3b0adb5","title":"/root/review_ci_fix","relationshipToParent":"subagent","parentThreadId":"parent","status":"running","futureField":{"a":1}}},
+                {"kind":"future.event","threadId":"thread:subagent:74653b3bd3b0adb5","newShape":[1,2]},
                 {"kind":"snapshot","snapshot":{"threads":[]}},
                 {"kind":"thread.updated","thread":{"id":"test-thread","status":"running","activeRunId":"test-run"}},
                 {"kind":"snapshot","snapshot":{"threads":[]}},
@@ -323,6 +477,8 @@ mod protocol_tests {
             1
         );
         assert!(events.iter().any(|e| e == "run.status.changed"));
+        assert!(events.iter().any(|e| e == "thread.created"));
+        assert!(events.iter().any(|e| e == "future.event"));
     }
 }
 

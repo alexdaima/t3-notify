@@ -31,6 +31,9 @@ Flags and matching environment variables:
 
 Discovery follows T3 Tots: `T3_HOME`, then `T3CODE_HOME`, otherwise
 `~/.t3/userdata` or `~/.t3/dev`, reading `server-runtime.json` host/port.
+If no runtime file exists, try the standard local server at `http://127.0.0.1:3773`
+with a warning. Use `--server-url` for a custom port when discovery metadata is
+missing. Invalid/unreadable runtime files remain errors.
 An explicit home overrides those environment variables. Wildcard bind addresses
 resolve to loopback; IPv6 hosts are bracketed. Runtime discovery repeats on every
 reconnect, so a restarted server can change ports. Ctrl-C stops the service.
@@ -45,7 +48,8 @@ and trigger a question or approval in T3 Code. Observe `thread.updated`,
 title, project, timestamp (when supplied), and a bounded summary. Stop/restart T3
 Code to check automatic reconnect and a fresh snapshot. Failed connections retry
 with exponential backoff from 1 to 60 seconds with jitter. Check token validity and URL if
-connections repeatedly fail. Authentication errors deliberately omit raw headers.
+connections repeatedly fail. Disconnect warnings include the underlying cause; handshake rejections include the
+HTTP status but omit response headers and bodies. The bearer token is redacted.
 
 The tracing prefix is local receipt time; the timestamp field is the server event
 or thread update time when available. Terminal control characters are escaped.
@@ -62,7 +66,9 @@ and [t3ctl](https://github.com/Deepusleepy/t3-tots/blob/main/tools/t3ctl), studi
 - Send a `Request` for `orchestration.subscribeShell`; handle single/batched
   frames, acknowledge each `Chunk`, and exchange protocol Ping/Pong.
 - Consume `snapshot`, `project.updated`, `thread.updated`, `thread.removed`,
-  and log future/unknown item kinds too. Reconnect on Exit/Defect, socket close,
+  and log future/unknown item kinds too. Subagent thread IDs remain opaque strings;
+  their title, project, parent metadata and lifecycle events are retained. Invalid
+  JSON and malformed thread updates are warned about and skipped. Reconnect on Exit/Defect, socket close,
   or 75 seconds without traffic; send heartbeat every 25 seconds.
 
 As in the reference, run ends and approvals/questions are represented by thread
